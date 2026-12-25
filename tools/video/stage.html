@@ -1,0 +1,123 @@
+<!doctype html>
+<!-- The stage of the LinkedIn video: the road at night, and the real site and app in a window on top of it.
+     render.mjs drives it frame by frame. -->
+<html lang="en"><head><meta charset="utf-8"><title>eyeTracker video stage</title>
+<link rel="stylesheet" href="../../web/style.css">
+<style>
+  html, body { width: 720px; height: 900px; overflow: hidden; background: #000; }
+  .layer { position: absolute; inset: 0; }
+  #road, #dawn { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #road { object-position: 38% 50%; filter: brightness(.82) contrast(1.06); }
+  #haze { background: rgb(11 16 27 / .5); opacity: 0; }
+  #window { position: absolute; left: 0; top: 0; width: 520px; height: 650px; overflow: hidden; transform-origin: 0 0; background: var(--night); box-shadow: 0 30px 110px rgb(0 0 0 / .7); }
+  #window iframe { display: block; border: 0; width: 520px; height: 650px; }
+  #caption { position: absolute; left: 44px; right: 44px; top: 0; height: 142px; display: flex; align-items: center; font-size: 39px; line-height: 1.08; font-weight: 620; letter-spacing: -.034em; text-wrap: balance; white-space: pre-line; }
+  #tap { position: absolute; width: 64px; height: 64px; margin: -32px 0 0 -32px; border-radius: 50%; background: rgb(255 255 255 / .55); box-shadow: 0 0 0 2px #fff; opacity: 0; }
+  #hook { display: flex; flex-direction: column; justify-content: center; padding: 0 52px; }
+  #hook .big { font-size: 236px; line-height: .86; font-weight: 640; letter-spacing: -.065em; }
+  #hook .line { font-size: 47px; line-height: 1.08; font-weight: 600; letter-spacing: -.036em; margin-top: 26px; text-wrap: balance; }
+  #hook .top-line { position: absolute; left: 52px; right: 52px; top: 74px; font-size: 62px; line-height: 1; font-weight: 640; letter-spacing: -.045em; text-shadow: 0 2px 30px rgb(0 0 0 / .8); white-space: pre-line; }
+  #outro { color: var(--ink); text-align: left; }
+  #outro { overflow: hidden; } #outro > :not(#dawn) { z-index: 2; }
+  #outro::before { z-index: 1; content: ""; position: absolute; inset: 0; background: linear-gradient(rgb(238 241 246 / .97) 34%, rgb(238 241 246 / .0) 74%); }
+  #outro > div { position: absolute; inset: 64px 52px auto; }
+  #outro .logo { font-size: 34px; } #outro .mark { width: 62px; }
+  #outro h1 { font-size: 78px; margin-top: 42px; }
+  #outro p { text-wrap: balance; margin-top: 26px; font-size: 27px; line-height: 1.35; color: #38445c; }
+  #outro .url { position: absolute; left: 52px; bottom: 92px; background: var(--ink); color: #fff; border-radius: 20px; padding: 20px 32px; font-size: 42px; font-weight: 640; letter-spacing: -.03em; }
+  #outro .credit { position: absolute; left: 52px; bottom: 30px; right: 52px; margin: 0; line-height: 1.3; font-size: 18px; color: #fff; text-shadow: 0 1px 8px rgb(0 0 0 / .7); }
+</style></head>
+<body>
+<div class="layer" id="roadLayer"><video id="road" src="../../web/media/road.mp4" muted></video></div>
+<div class="layer" id="haze"></div>
+<div id="caption"></div>
+<div id="window"><iframe id="app" src="../../web/index.html" allow="autoplay"></iframe></div>
+<div id="tap"></div>
+<div class="layer" id="hook"><p class="top-line" id="hookTop"></p><p class="big" id="metres"></p><p class="line" id="hookLine"></p></div>
+<div class="layer" id="outro" hidden><img id="dawn" src="../../web/media/dawn.jpg" alt=""><div><span class="logo"><span class="mark" id="mark"></span>eyeTracker</span>
+  <h1>Arrive awake.</h1><p>Free, in your browser. The video never leaves your device.</p></div>
+  <span class="url">eyetracker.web.app</span><p class="credit">Research project, not a safety device. Acted scenes: Ketut Subiyanto (Pexels), Mixkit.</p></div>
+<script type="module">
+import { Eye } from "../../web/eye.js";
+import { CYCLES, chime, output } from "../../web/sound.js";
+const $ = (id) => document.getElementById(id), clamp = (x) => Math.max(0, Math.min(1, x));
+const ease = (x) => { x = clamp(x); return x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2; };
+new Eye($("mark"));
+const app = () => $("app").contentDocument;
+const seek = (v, t) => new Promise((r) => { if (!v.duration || Math.abs(v.currentTime - t) < 1e-3) return r(); v.onseeked = r; v.currentTime = t; });
+
+window.stage = {
+  ease,
+  // eyelids over the road: 0 wide open, 1 shut
+  lids(c) {
+    const m = c <= 0 ? "none" : `radial-gradient(ellipse ${132 - 72 * c}% ${(1 - ease(c)) * 105}% at 50% 50%, #000 78%, transparent 100%)`;
+    $("roadLayer").style.maskImage = c >= 1 ? "linear-gradient(transparent, transparent)" : m;
+  },
+  hook(top, metres, line, red) {
+    $("hook").hidden = top == null && metres == null;
+    $("hookTop").textContent = top ?? "";
+    $("metres").textContent = metres ?? "";
+    $("hookLine").textContent = line ?? "";
+    $("hook").style.color = red ? "#ff5a4d" : "#fff";
+  },
+  // zoom 0: window below the caption; 1: the app fills the picture. rise 0-1: the window comes in from below.
+  window(zoom, rise = 1) {
+    const z = ease(zoom), s = (720 / 520) * (0.835 + 0.165 * z), x = 59.4 * (1 - z), y = 148 * (1 - z) + (1 - ease(rise)) * 800;
+    Object.assign($("window").style, { transform: `translate(${x}px, ${y}px) scale(${s})`, borderRadius: `${26 * (1 - z)}px`, visibility: rise > 0 ? "visible" : "hidden" });
+    $("caption").style.opacity = String(1 - clamp(z * 2));
+    $("roadLayer").style.filter = rise > 0 ? `blur(${16 * ease(rise)}px)` : "";
+    $("haze").style.opacity = ease(rise);
+  },
+  caption(text) { $("caption").textContent = text; },
+  tap(ref, p) {                              // p 0-1: a finger touches a button of the page
+    if (p <= 0 || p >= 1) { $("tap").style.opacity = 0; return; }
+    const b = app().getElementById(ref).getBoundingClientRect(), w = $("window").getBoundingClientRect(), s = w.width / 520;
+    Object.assign($("tap").style, { opacity: String(Math.min(1, 4 * p, 4 - 4 * p)), left: `${w.left + (b.left + b.width / 2) * s}px`, top: `${w.top + (b.top + b.height / 2) * s}px`,
+      transform: `scale(${1.25 - 0.45 * ease(Math.min(1, p * 2))})` });
+  },
+  outro(t) { $("outro").hidden = false; $("dawn").style.transform = `scale(${1.02 + 0.022 * t})`; $("dawn").style.transformOrigin = "38% 48%"; },
+  // All moving pictures and CSS animations follow the video's clock. curveAt: when the report's curve starts to draw.
+  async clock(t, curveAt = Infinity) {
+    await seek($("road"), t % 10.6);
+    if (app().body.dataset.view === "home") await Promise.all([...app().querySelectorAll(".home video")].map((v) => { v.pause(); return seek(v, (t + 1) % Math.max(0.1, (v.duration || 1) - 0.1)); }));
+    for (const d of [document, app()]) for (const a of d.getAnimations()) {
+      a.pause();
+      a.currentTime = a.animationName === "draw" ? Math.max(0, (t - curveAt) * 1000) : t * 1000;
+    }
+  },
+  // spans: [{stage, from, to}], chimes: [t]. The app's own alarm sounds plus a quiet road; returns a 16-bit WAV in base64.
+  async sound(spans, chimes, seconds, volume, hush) {
+    const ctx = new OfflineAudioContext(1, Math.ceil(seconds * 48000), 48000), { input } = output(ctx, volume);
+    for (const s of spans) {
+      const bus = ctx.createGain();
+      bus.connect(input);
+      bus.gain.setValueAtTime(1, 0);
+      bus.gain.setTargetAtTime(0, s.to, 0.012);
+      for (let at = s.from + 0.02; at < s.to;) at += CYCLES[s.stage](ctx, bus, at);
+    }
+    for (const t of chimes) chime(ctx, input, t);
+    const noise = ctx.createBuffer(1, ctx.length, 48000), y = noise.getChannelData(0);
+    for (let i = 0, b = 0; i < y.length; i++) y[i] = 3 * (b = (b + 0.02 * (Math.random() * 2 - 1)) / 1.02);   // brown noise: tyres and wind
+    const src = ctx.createBufferSource(), low = ctx.createBiquadFilter(), g = ctx.createGain();
+    src.buffer = noise;
+    low.frequency.value = 420;
+    g.gain.setValueAtTime(0, 0);
+    g.gain.linearRampToValueAtTime(0.55, 0.4);
+    g.gain.setValueAtTime(0.55, hush);
+    g.gain.linearRampToValueAtTime(0.16, hush + 1.2);
+    g.gain.setValueAtTime(0.16, seconds - 1);
+    g.gain.linearRampToValueAtTime(0, seconds);
+    src.connect(low).connect(g).connect(ctx.destination);
+    src.start();
+    const x = (await ctx.startRendering()).getChannelData(0), v = new DataView(new ArrayBuffer(44 + x.length * 2));
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, "RIFF"); v.setUint32(4, 36 + x.length * 2, true); str(8, "WAVEfmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true); v.setUint32(24, 48000, true); v.setUint32(28, 96000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, "data"); v.setUint32(40, x.length * 2, true);
+    x.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+    let out = ""; const b = new Uint8Array(v.buffer);
+    for (let i = 0; i < b.length; i += 32768) out += String.fromCharCode(...b.subarray(i, i + 32768));
+    return btoa(out);
+  },
+};
+</script></body></html>

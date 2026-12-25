@@ -33,3 +33,11 @@ access_token
 
 # Trained model weights ARE committed (one per version) so evaluation and the demo run after cloning
 !models/*/model.pt
+
+# Firebase CLI cache and logs
+.firebase/
+firebase-debug.log
+
+# Rendered videos (tools/video/render.mjs) and its npm package
+marketing/
+node_modules/

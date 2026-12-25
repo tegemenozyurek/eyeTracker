@@ -325,3 +325,33 @@ the browser (parity test: 4 real windows within 4.5e-6). Chosen on validation fo
 tested once: 44.9% window accuracy and 44.7% macro F1 (before: 44.4% and 44.4%), alert vs drowsy 66.9%. A small
 gain within the noise; the honest conclusion stays the same: on new drivers, the learned model is level with the
 learned rules, and a personal baseline is what would really help.
+
+## Step 18: from demo to product
+
+**Hosting** moved from GitHub Pages to Firebase Hosting ([eyetracker.web.app](https://eyetracker.web.app)); the Pages workflow
+is gone and a deploy is now a deliberate command. The site needs no Firebase SDK, so none is loaded, and no analytics.
+
+**The alarm** was the weak spot: one short beep when the state turned red, switched off by default. Now a small policy
+([`web/alarm.js`](web/alarm.js)) separates danger right now (eyes closed, eyes off the road: a loop that escalates and stops the
+moment the driver is back) from fatigue (spoken reminders that keep coming back). The detection rules did not change,
+so every number measured on UTA-RLDD still holds. Six tests drive the policy with the real rules on synthetic frames.
+
+**The report.** The old end of a drive was a box with four numbers. Now it is a fatigue report: verdict, advice, the PERCLOS
+curve and every alarm. The verdict uses the limits of the rules, not an invented score. Yawns are counted over the whole drive
+(the rules only look at the last 5 minutes), and time asleep with a tilted head is not counted as looking away as well.
+
+**The first visit** used to sit still for seconds while about 11 MB came in, which looked broken. The page now shows the real
+download progress, offers a retry when it fails, and keeps the large files in the browser's Cache Storage.
+
+**The interface** is one drive: the product page starts on the road at night, seen through the driver's eyelids, and ends in
+daylight, where the report is read. Colour is reserved for the driver's state. In the drive view the drawn eye closes with the
+driver's, and on a tall phone the picture follows the face. Models, raw signals and the 32×32 crops are in Settings. Apart from
+the settings and the model files, nothing is stored.
+
+The page also explains the three models, what they were trained on and how they score, with the numbers of the benchmark,
+including that `eyeTrack1` does not beat the rules yet.
+
+**The film** ([`tools/video/render.mjs`](tools/video/render.mjs)) runs the real app on acted, freely licensed clips, frame by frame. Every alarm in it is
+a real detection at the time the app decided, the sound comes from the app's own synthesizer, and the report is the one the app
+wrote about that drive. Only the download bar on the page is played back at a fixed speed. One thing it shows honestly: the actor
+yawns behind his hand, and the yawn counter stays at 0.
