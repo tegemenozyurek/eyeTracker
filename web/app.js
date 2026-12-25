@@ -1,16 +1,21 @@
-// eyeTracker live: webcam -> MediaPipe Face Landmarker -> per-frame signals -> driver-state model.
+// eyeTracker: camera -> MediaPipe Face Landmarker -> per-frame signals -> driver state -> alarm.
 // Everything runs in the browser; no frame ever leaves the device.
-import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.0/vision_bundle.mjs";
 import { DriverRules, RULES } from "./rules.js";
+import { ALARM, AlarmPolicy } from "./alarm.js";
+import { Siren, VOICE } from "./sound.js";
+import { Session } from "./session.js";
+import { Eye } from "./eye.js";
+import { clock, exampleDrive, renderReport } from "./report.js";
+import { download } from "./assets.js";
 import { CORNERS, cropBox, eyeCrop, toGray } from "./eyecrop.js";
 import { FEATURES, blinkChannels, frameFeatures } from "./features.js";
-import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/ort.wasm.min.mjs";
 
-ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/";
-
-const MEDIAPIPE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.0/wasm";
+const MEDIAPIPE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.0";
+const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/";
 const LANDMARKER_MODEL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const SAMPLE = "sample/drive.mp4";
+let ort;   // onnxruntime-web; loaded in init(), so the page is there before the libraries are
 
 // MediaPipe face-mesh indices. "Right" / "left" are the person's own eyes.
 const EYE_R = [33, 160, 158, 133, 153, 144];   // corner, top, top, corner, bottom, bottom (for EAR)
@@ -19,21 +24,25 @@ const EYE_R_RING = [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 1
 const EYE_L_RING = [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382];
 const LIPS = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146];
 
-// rules first, then the eye models from web/models/manifest.json (scripts/export_web.py), then what is still to come.
-const RULES_MODEL = { version: "rules", live: true, tagline: "Baseline, no learning",
-  changes: ["Eye closed when MediaPipe's eyeBlink score ≥ 0.5", "PERCLOS over 60 s, long closures, yawns",
-            "Head pose vs a calibrated road direction"] };
-const COMING = [];
+// rules first, then the models from web/models/manifest.json (scripts/export_web.py).
+const RULES_MODEL = { version: "rules", tagline: "No learned eye model: MediaPipe's blink score decides" };
 
-const $ = (id) => document.getElementById(id);
-const ui = Object.fromEntries(["video", "overlay", "viewport", "empty", "banner", "camera", "file", "recalibrate", "sound",
-  "mesh", "showCrops", "stats", "models", "state", "stateLabel", "stateSub", "eyeL", "eyeR", "eyeLBar", "eyeRBar",
-  "blinks", "blinkInfo", "yawns", "yawnInfo", "perclos", "perclosArc", "perclosInfo", "pose", "poseInfo", "offroad",
-  "offroadArc", "offroadInfo", "spark", "crops", "cropL", "cropR", "temporal", "temporalInfo", "temporalBars", "app"].map((id) => [id, $(id)]));
+const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map((el) => [el.id, el]));
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const pct = (x, d = 0) => `${(x * 100).toFixed(d)}%`;
 
-const state = { landmarker: null, rules: new DriverRules(), source: null, stream: null, loopId: 0, mirrored: true,
-  fps: 0, lastFrame: 0, detectMs: 0, history: [], lastLevel: 0, model: "rules", eyeModel: null, inferMs: 0, models: [],
-  temporal: null };
+// Settings survive a reload; besides them the page only keeps the downloaded model files (assets.js).
+const saved = (() => { try { return JSON.parse(localStorage.getItem("eyeTracker")) ?? {}; } catch { return {}; } })();
+function save(patch) {
+  Object.assign(saved, patch);
+  try { localStorage.setItem("eyeTracker", JSON.stringify(saved)); } catch { /* private mode: settings last until reload */ }
+}
+
+const state = { landmarker: null, rules: new DriverRules(), alarm: new AlarmPolicy(), session: new Session(), source: null,
+  stream: null, loopId: 0, mirrored: true, fps: 0, lastFrame: 0, detectMs: 0, history: [], model: "rules", eyeModel: null,
+  inferMs: 0, models: [], temporal: null, order: null, wakeLock: null, url: null };
+const siren = new Siren({ volume: saved.volume ?? 0.9, on: saved.sound ?? true, voice: saved.voice ?? true,
+  language: VOICE[saved.language] ? saved.language : VOICE[navigator.language.slice(0, 2)] ? navigator.language.slice(0, 2) : "en" });
 
 // ---------------------------------------------------------------- per-frame signals
 
@@ -126,148 +135,198 @@ async function temporalStep(f, s) {
 
 // ---------------------------------------------------------------- loop
 
+// One video frame at time `now` (ms): measure, judge, sound, show.
+async function step(v, now) {
+  const t0 = performance.now();
+  const result = state.landmarker.detectForVideo(v, now);
+  state.detectMs = 0.9 * state.detectMs + 0.1 * (performance.now() - t0);
+  const f = signals(result, v.videoWidth, v.videoHeight, now / 1000);
+  const showCrops = ui.diagnostics.open && !ui.settings.hidden;
+  let crops = null;
+  if (f.face && (state.eyeModel || showCrops)) crops = ["right", "left"].map((eye) => extractEye(v, f.pts, eye));
+  if (f.face && state.eyeModel) {
+    const model = state.eyeModel;
+    const [pR, pL] = await classifyEyes(crops);
+    if (model !== state.eyeModel) return;  // the model was switched meanwhile
+    Object.assign(f, { blinkR: pR, blinkL: pL });
+  }
+  const s = state.rules.update(f);
+  if (state.temporal) await temporalStep(f, s);
+  if (!state.source) return;               // the drive ended while a model was running
+  const order = state.order = state.alarm.update(s, f.t);
+  siren.play(order);
+  if (order.say === "microsleep") navigator.vibrate?.([400, 100, 400, 100, 400]);
+  state.session.add(s, order, f.t);
+  state.history.push({ t: f.t, closure: f.face ? (f.blinkL + f.blinkR) / 2 : null, level: s.level });
+  while (state.history.length && state.history[0].t < f.t - 60) state.history.shift();
+  draw(f, v.videoWidth, v.videoHeight);
+  render(f, s, order);
+  if (showCrops && crops) renderCrops(crops);
+}
+
 async function loop(id) {
   if (id !== state.loopId || !state.source) return;
   const v = state.source;
   if (v.readyState >= 2 && !v.paused) {
     const now = performance.now();
-    const t0 = performance.now();
-    const result = state.landmarker.detectForVideo(v, now);
-    state.detectMs = 0.9 * state.detectMs + 0.1 * (performance.now() - t0);
-    const f = signals(result, v.videoWidth, v.videoHeight, now / 1000);
-    let crops = null;
-    if (f.face && (state.eyeModel || ui.showCrops.checked)) crops = ["right", "left"].map((eye) => extractEye(v, f.pts, eye));
-    if (f.face && state.eyeModel) {
-      const model = state.eyeModel;
-      const [pR, pL] = await classifyEyes(crops);
-      if (model !== state.eyeModel) return loop(id);  // the model was switched meanwhile
-      Object.assign(f, { blinkR: pR, blinkL: pL });
-    }
-    const s = state.rules.update(f);
-    if (state.temporal) await temporalStep(f, s);
-    state.history.push({ t: f.t, closure: f.face ? (f.blinkL + f.blinkR) / 2 : null, level: s.level });
-    while (state.history.length && state.history[0].t < f.t - 60) state.history.shift();
-    draw(f, v.videoWidth, v.videoHeight);
-    render(f, s);
-    if (ui.showCrops.checked && crops) renderCrops(crops);
+    await step(v, now);
     if (state.lastFrame) state.fps = 0.9 * state.fps + 0.1 * (1000 / Math.max(1, now - state.lastFrame));
     state.lastFrame = now;
-    ui.stats.textContent = `${state.fps.toFixed(0)} fps · face tracking ${state.detectMs.toFixed(1)} ms` +
-      (state.eyeModel ? ` · ${state.model} ${state.inferMs.toFixed(1)} ms (both eyes)` : " · rules");
   }
   if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => loop(id));
   else requestAnimationFrame(() => loop(id));
 }
 
-// ---------------------------------------------------------------- drawing
+// ---------------------------------------------------------------- drive view
 
-function draw(f, width, height) {
-  const rect = ui.overlay.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-  ui.overlay.width = Math.round(rect.width * dpr);
-  ui.overlay.height = Math.round(rect.height * dpr);
-  const ctx = ui.overlay.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, rect.width, rect.height);
-  if (!f.face || !ui.mesh.checked) return;
-  const scale = Math.min(rect.width / width, rect.height / height);
-  const ox = (rect.width - width * scale) / 2, oy = (rect.height - height * scale) / 2;
-  const P = ([x, y]) => [ox + (state.mirrored ? width - x : x) * scale, oy + y * scale];
-  const ring = (idx, color) => {
-    ctx.beginPath();
-    idx.forEach((i, k) => { const [x, y] = P(f.pts[i]); k ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
-    ctx.closePath();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
-    ctx.stroke();
-  };
-  const closedColor = (b) => (b >= RULES.closedBlink ? "#f43f5e" : "#34d399");
-  ring(EYE_R_RING, closedColor(f.blinkR));
-  ring(EYE_L_RING, closedColor(f.blinkL));
-  ring(LIPS, f.jawOpen > RULES.yawnJaw ? "#f59e0b" : "rgba(148,163,184,.7)");
-}
+const dial = new Eye(ui.dial);
+for (const host of [ui.logoMark, ui.driveMark]) new Eye(host);
 
-const pct = (x, d = 0) => `${(x * 100).toFixed(d)}%`;
-
-function render(f, s) {
-  ui.state.dataset.level = String(s.level);
-  ui.app.dataset.level = s.face || s.calibrated ? String(s.level) : "none";  // colours the frame around the video
-  ui.stateLabel.textContent = s.face || s.calibrated ? s.levelName : "No face";
-  ui.stateSub.textContent = !s.calibrated ? (s.face ? "Calibrating: look at the road (the screen)…" : "Look at the camera")
-    : s.reasons.length ? s.reasons.join(" · ") : `${state.model} · all signals normal`;
-  ui.banner.hidden = s.level === 0;
-  ui.banner.dataset.level = String(s.level);
-  ui.banner.textContent = s.level === 2 ? "⚠ Take a break" : "Attention";
-  if (s.level === 2 && state.lastLevel < 2 && ui.sound.checked) beep();
-  state.lastLevel = s.level;
-
-  const eye = (b) => (b == null ? "–" : b >= RULES.closedBlink ? "closed" : "open");
-  const how = (b) => (state.eyeModel ? ` · ${pct(b)} closed` : ` · blink ${b.toFixed(2)}`);
-  ui.eyeL.textContent = f.face ? `${eye(f.blinkL)}${how(f.blinkL)} · EAR ${f.earL.toFixed(2)}` : "–";
-  ui.eyeR.textContent = f.face ? `${eye(f.blinkR)}${how(f.blinkR)} · EAR ${f.earR.toFixed(2)}` : "–";
-  ui.eyeLBar.style.width = f.face ? pct(f.blinkL, 1) : "0%";
-  ui.eyeRBar.style.width = f.face ? pct(f.blinkR, 1) : "0%";
-  ui.blinks.textContent = s.blinks;
-  ui.blinkInfo.textContent = `${s.blinksPerMin.toFixed(0)}/min` + (s.lastBlinkS != null ? ` · last ${(s.lastBlinkS * 1000).toFixed(0)} ms` : "")
-    + (s.longClosures ? ` · ${s.longClosures} long` : "");
-  ui.yawns.textContent = s.yawns;
-  ui.yawnInfo.textContent = s.yawning ? "yawning…" : `head nods: ${s.nods}`;
-  ui.perclos.textContent = s.perclosReady ? pct(s.perclos, 1) : "…";
-  gauge(ui.perclosArc, s.perclos / 0.3, !s.perclosReady ? "var(--muted)" : s.perclos >= RULES.perclosBreak ? "var(--break)"
-    : s.perclos >= RULES.perclosAttention ? "var(--attention)" : "var(--ok)");
-  ui.perclosInfo.textContent = s.perclosReady ? `Attention ${pct(RULES.perclosAttention, 1)} · break ${pct(RULES.perclosBreak)}`
-    : `warming up ${s.observedS.toFixed(0)} / ${RULES.perclosMinS} s`;
-  const road = s.road ?? { pitch: 0, yaw: 0 };
-  ui.pose.textContent = f.face ? `${(f.pitch - road.pitch).toFixed(0)}° / ${(f.yaw - road.yaw).toFixed(0)}° / ${f.roll.toFixed(0)}°` : "–";
-  ui.poseInfo.textContent = s.calibrated ? "pitch and yaw relative to the calibrated road direction" : "calibrating: absolute angles";
-  ui.offroad.textContent = s.offRoad ? `${s.offRoadS.toFixed(1)} s` : s.calibrated ? "0.0 s" : "–";
-  gauge(ui.offroadArc, s.offRoadS / 5, s.offRoadS >= RULES.offRoadBreakS ? "var(--break)"
-    : s.offRoadS >= RULES.offRoadAttentionS ? "var(--attention)" : "var(--ok)");
-  ui.offroadInfo.textContent = `Attention ${RULES.offRoadAttentionS} s · break ${RULES.offRoadBreakS} s`;
-  drawSpark();
-  renderTemporal(s.temporal);
-}
-
-// Half-circle gauge (SVG path with pathLength 100): fill to `share` of the scale, in `color`.
-function gauge(el, share, color) {
-  const v = Math.max(0, Math.min(1, share));
-  el.style.strokeDasharray = `${(v * 100).toFixed(1)} 100`;
-  el.style.stroke = color;
-  el.style.opacity = v > 0.004 ? 1 : 0;  // a zero-length line with round ends would still draw a dot
-}
-
-function renderTemporal(t) {
-  ui.temporal.hidden = !t;
-  if (!t) return;
-  ui.temporalInfo.textContent = t.probs ? (t.ready ? "last 60 s, updated every 2 s" : `face found in only ${pct(t.faceShare)} of the last minute`)
-    : `collecting the first minute: ${t.filled.toFixed(0)} / 60 s`;
-  ui.temporalBars.innerHTML = t.classes.map((c, k) => `<div class="tbar"><span>${c}</span><i class="meter"><span style="width:${
-    t.probs ? (t.probs[k] * 100).toFixed(1) : 0}%;background:${["var(--ok)", "var(--attention)", "var(--break)"][k]}"></span></i>` +
-    `<b>${t.probs ? pct(t.probs[k]) : "–"}</b></div>`).join("");
-}
-
-function drawSpark() {
-  const c = ui.spark, dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = 60;
-  c.width = w * dpr;
-  c.height = h * dpr;
+function fitCanvas(c) {
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
   const ctx = c.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const hist = state.history;
-  if (hist.length < 2) return;
-  const t1 = hist.at(-1).t, X = (t) => w - ((t1 - t) / 60) * w, Y = (v) => h - 4 - v * (h - 8);
-  ctx.strokeStyle = "rgba(148,163,184,.35)";
-  ctx.setLineDash([3, 3]);
-  ctx.beginPath(); ctx.moveTo(0, Y(RULES.closedBlink)); ctx.lineTo(w, Y(RULES.closedBlink)); ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.strokeStyle = getComputedStyle(document.body).getPropertyValue("--text").trim() || "#161616";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  let pen = false;
-  for (const p of hist) {
-    if (p.closure == null) { pen = false; continue; }
-    pen ? ctx.lineTo(X(p.t), Y(p.closure)) : ctx.moveTo(X(p.t), Y(p.closure));
-    pen = true;
+  return { ctx, w, h };
+}
+
+// The video fills the screen, so a tall phone shows only a part of its width: keep the driver's face in that part.
+let focus = 0.5;
+function frameFace(f, width, scale, w) {
+  if (f.face) {
+    const x = (f.pts[EYE_R[0]][0] + f.pts[EYE_L[3]][0]) / 2 / width;
+    focus += ((state.mirrored ? 1 - x : x) - focus) * 0.06;
   }
-  ctx.stroke();
+  const over = w - width * scale;           // <= 0: how much of the video is cut off
+  const ox = Math.min(0, Math.max(over, w / 2 - focus * width * scale)), share = over ? (ox / over) * 100 : 50;
+  ui.video.style.objectPosition = `${(state.mirrored ? 100 - share : share).toFixed(2)}% 50%`;   // a mirrored element counts from the right
+  return ox;
+}
+
+// Outlines of both eyes and the mouth on top of it.
+function draw(f, width, height) {
+  const { ctx, w, h } = fitCanvas(ui.overlay);
+  const scale = Math.max(w / width, h / height), ox = frameFace(f, width, scale, w);
+  if (!f.face || !ui.mesh.checked) return;
+  const oy = (h - height * scale) / 2;
+  const ring = (idx, color) => {
+    ctx.beginPath();
+    for (const i of idx) { const [x, y] = f.pts[i]; ctx.lineTo(ox + (state.mirrored ? width - x : x) * scale, oy + y * scale); }
+    ctx.closePath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+  };
+  const eye = (b) => (b >= RULES.closedBlink ? "#ff5a4d" : "#5fe0b0");
+  ring(EYE_R_RING, eye(f.blinkR));
+  ring(EYE_L_RING, eye(f.blinkL));
+  ring(LIPS, f.jawOpen > RULES.yawnJaw ? "#ffb547" : "rgb(255 255 255 / .4)");
+}
+
+// The eye model answers "closed?" with a probability, not a lid height. Below the 0.5 limit the drawn eye stays mostly
+// open, above it the lid drops; a little inertia makes it move like a lid.
+let lid = 0;
+function lidPosition(closure) {
+  const target = closure < RULES.closedBlink ? closure * 0.5 : 0.7 + (closure - 0.5) * 0.6;
+  return lid += (target - lid) * 0.55;
+}
+
+const TITLES = { microsleep: "Wake up", offroad: "Eyes on the road", break: "Take a break", tired: "Getting tired" };
+
+function why(s, kind) {
+  if (!s.face) return "Your face is not in view";
+  if (kind === "microsleep") return `Eyes closed for ${s.closureNow.toFixed(1)} s`;
+  if (kind === "offroad") return `Looking away for ${s.offRoadS.toFixed(1)} s`;
+  if (kind === "break" || kind === "tired") {
+    if (s.yawns >= RULES.yawnsAttention) return `${s.yawns} yawns in 5 minutes`;
+    return state.temporal ? "Signs of drowsiness over the last minute" : `Eyes closed for ${pct(s.perclos)} of the last minute`;
+  }
+  if (s.closed && s.closureNow > 0.4) return "Eyes closed";
+  return s.level ? "Good, you are back" : "Eyes open, looking ahead";
+}
+
+function meter(bar, share, color) {
+  bar.style.width = pct(clamp01(share), 1);
+  bar.style.setProperty("--c", color);
+}
+const color = (v, a, b) => (v >= b ? "var(--break)" : v >= a ? "var(--attention)" : "#fff");
+
+function render(f, s, order) {
+  const { kind, stage } = order;
+  ui.app.dataset.level = s.calibrated ? String(s.level) : "none";
+  ui.app.dataset.alarm = s.calibrated ? String(Math.min(2, stage)) : "0";
+  ui.app.dataset.held = String(!kind && s.level > 0);   // the rules hold a level for 4 s after the danger is over
+  ui.clock.textContent = clock(f.t - state.session.t0);
+
+  ui.calibrate.hidden = s.calibrated || !f.face;
+  if (s.calibrated) {
+    ui.stateLabel.textContent = kind ? TITLES[kind] : s.level ? "Welcome back" : "Awake";
+    ui.stateSub.textContent = why(s, kind);
+  } else {
+    ui.stateLabel.textContent = f.face ? "Look at the road" : "Looking for you";
+    ui.stateSub.textContent = f.face ? "Learning your normal position" : "Sit in view of the camera, with light on your face";
+    ui.calibrateBar.style.width = pct(state.rules.calib.length ? clamp01((f.t - state.rules.calib[0].t) / RULES.calibrateS) : 0);
+  }
+  ui.awake.hidden = !(kind === "break" || kind === "tired");
+
+  const road = s.road ?? { pitch: 0, yaw: 0 };
+  if (f.face) dial.set(lidPosition((f.blinkL + f.blinkR) / 2), s.calibrated ? ((f.yaw - road.yaw) / 45) * (state.mirrored ? -1 : 1) : 0);
+
+  ui.perclos.textContent = s.perclosReady ? pct(s.perclos, 1) : "…";
+  meter(ui.perclosBar, s.perclosReady ? s.perclos / 0.2 : 0, color(s.perclos, RULES.perclosAttention, RULES.perclosBreak));
+  const awayS = kind === "microsleep" ? 0 : s.offRoadS;   // a sleeping head tilts away: that is one problem, not two
+  ui.offroad.textContent = `${awayS.toFixed(1)} s`;
+  meter(ui.offroadBar, awayS / 6, color(awayS, RULES.offRoadAttentionS, RULES.offRoadBreakS));
+  ui.blinks.textContent = f.t - state.session.t0 < 10 ? "…" : s.blinksPerMin.toFixed(0);
+  ui.yawns.textContent = s.yawns;
+  drawTrace();
+  if (!ui.settings.hidden) renderRaw(f, s, road);
+}
+
+// Eye closure over the last 60 s; the colour is the driver state at that moment.
+function drawTrace() {
+  const { ctx, w, h } = fitCanvas(ui.spark), hist = state.history;
+  if (hist.length < 2) return;
+  const t1 = hist.at(-1).t, X = (t) => w - ((t1 - t) / 60) * w, Y = (v) => h - 3 - v * (h - 6);
+  ctx.strokeStyle = "rgb(255 255 255 / .16)";
+  ctx.beginPath(); ctx.moveTo(0, Y(0)); ctx.lineTo(w, Y(0)); ctx.stroke();
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  const ink = { 1: "#1b1400", 2: "#fff" }[ui.app.dataset.alarm];   // on a coloured strip one plain line
+  const colors = ink ? [ink, ink, ink] : ["#dfe5ee", "#ffb547", "#ff5a4d"];
+  let level = null, last = null;
+  for (const p of hist) {
+    if (p.closure == null) { if (level != null) ctx.stroke(); level = last = null; continue; }
+    if (p.level !== level) {
+      if (level != null) ctx.stroke();
+      ctx.beginPath();
+      ctx.strokeStyle = colors[p.level];
+      if (last) ctx.moveTo(X(last.t), Y(last.closure));
+      level = p.level;
+    }
+    ctx.lineTo(X(p.t), Y(p.closure));
+    last = p;
+  }
+  if (level != null) ctx.stroke();
+}
+
+function renderRaw(f, s, road) {
+  ui.stats.textContent = `${state.fps.toFixed(0)} fps, face ${state.detectMs.toFixed(0)} ms` + (state.eyeModel ? `, eyes ${state.inferMs.toFixed(1)} ms` : "");
+  const eye = (b, ear) => (f.face ? `${b >= RULES.closedBlink ? "closed" : "open"} (${pct(b)}), EAR ${ear.toFixed(2)}` : "–");
+  ui.eyeR.textContent = eye(f.blinkR, f.earR);
+  ui.eyeL.textContent = eye(f.blinkL, f.earL);
+  ui.pose.textContent = f.face ? `${(f.pitch - road.pitch).toFixed(0)}° / ${(f.yaw - road.yaw).toFixed(0)}° / ${f.roll.toFixed(0)}°` : "–";
+  ui.blinkInfo.textContent = s.lastBlinkS == null ? "–" : `${(s.lastBlinkS * 1000).toFixed(0)} ms`;
+  ui.nods.textContent = s.nods;
+  const t = s.temporal;
+  ui.temporal.hidden = !t;
+  if (!t) return;
+  ui.temporalInfo.textContent = !t.probs ? `eyeTrack1 is collecting its first minute: ${t.filled.toFixed(0)} / 60 s`
+    : t.ready ? "eyeTrack1 on the last 60 s" : `Face found in only ${pct(t.faceShare)} of the last minute`;
+  ui.temporalBars.innerHTML = t.classes.map((c, k) => `<div class="tbar"><span>${c}</span><i><span style="width:${
+    t.probs ? pct(t.probs[k], 1) : 0};background:${["var(--ok)", "var(--attention)", "var(--break)"][k]}"></span></i>` +
+    `<b>${t.probs ? pct(t.probs[k]) : "–"}</b></div>`).join("");
 }
 
 // The aligned 32x32 eye crop shared with training (web/eyecrop.js = src/eyecrop.py, checked by
@@ -301,181 +360,317 @@ function renderCrops(crops) {
   }
 }
 
-let audio = null;
-function beep() {
-  audio ??= new AudioContext();
-  const osc = audio.createOscillator(), gain = audio.createGain();
-  osc.frequency.value = 880;
-  gain.gain.setValueAtTime(0.15, audio.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.5);
-  osc.connect(gain).connect(audio.destination);
-  osc.start();
-  osc.stop(audio.currentTime + 0.5);
+// ---------------------------------------------------------------- starting and ending a drive
+
+function note(text, error = false) {
+  ui.homeNote.textContent = text;
+  ui.homeNote.classList.toggle("error", error);
 }
 
-// ---------------------------------------------------------------- sources
+function openSettings(open) {
+  ui.settings.hidden = !open;
+  ui.settingsBtn.setAttribute("aria-expanded", String(open));
+}
 
-function startSource(mirrored) {
-  state.mirrored = mirrored;
-  ui.video.classList.toggle("mirrored", mirrored);
-  ui.empty.hidden = true;
-  ui.recalibrate.disabled = false;
+// Keeps the phone's screen on: a dark screen stops the camera.
+async function keepAwake() {
+  try { state.wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* low battery or not supported */ }
+}
+
+function resetJudgement() {
   state.rules.reset();
+  state.alarm.reset();
   state.history = [];
   if (state.temporal) Object.assign(state.temporal, { buffer: [], probs: null, lastSample: null, lastRun: null });
+}
+
+function startSource({ mirrored, sample = false }) {
+  state.mirrored = mirrored;
+  ui.video.classList.toggle("mirrored", mirrored);
+  ui.sampleTag.hidden = !sample;
+  resetJudgement();
+  state.session.reset();
+  focus = 0.5;
   state.source = ui.video;
-  state.loopId++;
-  loop(state.loopId);
+  document.body.dataset.view = "drive";
+  for (const v of scenery) v.pause();
+  keepAwake();
+  loop(++state.loopId);
+}
+
+// Runs a start function with both start buttons locked; loading problems end up as a sentence on the page.
+async function begin(start) {
+  siren.unlock();                          // has to happen inside the click
+  const buttons = [ui.camera, ui.sample, ui.cameraEnd];
+  for (const b of buttons) b.disabled = true;
+  if (ui.loader.dataset.state === "error") retry();
+  if (ui.loader.dataset.state === "loading") {
+    note("Your drive starts as soon as this is done.");
+    ui.loader.scrollIntoView({ block: "center" });
+  }
+  try {
+    await ready;
+    await start();
+    note(READY_NOTE);
+  } catch (err) {
+    console.error(err);
+    if (ui.loader.dataset.state !== "error") note({ NotAllowedError: "Camera access is blocked. Allow it in the address bar, then start again.",
+      NotFoundError: "No camera found. Connect one, or watch the sample drive.",
+      NotReadableError: "Another app is using the camera. Close it, then start again." }[err.name]
+      ?? "Could not start. Check your connection and reload the page.", true);
+    stop();
+  }
+  for (const b of buttons) b.disabled = false;
 }
 
 async function startCamera() {
-  try {
-    state.stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, audio: false });
-  } catch (err) {
-    ui.empty.hidden = false;
-    ui.empty.innerHTML = `<div class="empty-icon">📷</div><p>Camera not available: ${err.message}</p>` +
-      `<p class="muted">Allow camera access in the address bar, or use a video file.</p>`;
-    return;
-  }
+  note("Waiting for the camera…");
+  stop();
+  state.stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, audio: false });
   ui.video.removeAttribute("src");
   ui.video.srcObject = state.stream;
   await ui.video.play();
-  ui.viewport.style.aspectRatio = `${ui.video.videoWidth} / ${ui.video.videoHeight}`;
-  ui.camera.querySelector("span").textContent = "Stop camera";
-  startSource(true);
+  startSource({ mirrored: true });
+}
+
+async function openVideo(url, options = {}) {
+  stop();
+  ui.video.srcObject = null;
+  ui.video.src = url;
+  await new Promise((resolve, reject) => {
+    ui.video.onloadeddata = resolve;
+    ui.video.onerror = () => reject(new Error("video cannot be played"));
+  });
+  // The browser refuses to play video in a background tab; it starts once the tab is visible again.
+  await ui.video.play().catch(() => document.addEventListener("visibilitychange", () => ui.video.play().catch(() => {}), { once: true }));
+  startSource({ mirrored: false, ...options });
 }
 
 function stop() {
   state.stream?.getTracks().forEach((t) => t.stop());
-  state.stream = null;
-  state.source = null;
+  state.stream = state.source = null;
+  state.loopId++;
+  siren.silence();
   ui.video.pause();
   ui.video.srcObject = null;
-  ui.camera.querySelector("span").textContent = "Start camera";
+  state.wakeLock?.release();
+  state.wakeLock = null;
+  setFlash(false);
+  openSettings(false);
+  document.body.dataset.view = "home";
+  playScenery();
 }
 
-async function openVideo(file) {
-  if (!file) return;
+function endDrive() {
   stop();
-  ui.video.srcObject = null;
-  ui.video.src = URL.createObjectURL(file);
-  ui.video.loop = true;
-  try {
-    await ui.video.play();
-  } catch {
-    // The browser refuses to play video in a background tab; it starts once the tab is visible again.
-    document.addEventListener("visibilitychange", () => ui.video.play().catch(() => {}), { once: true });
-  }
-  await new Promise((resolve) => (ui.video.readyState >= 1 ? resolve() : ui.video.addEventListener("loadedmetadata", resolve, { once: true })));
-  ui.viewport.style.aspectRatio = `${ui.video.videoWidth} / ${ui.video.videoHeight}`;
-  startSource(false);
+  const r = state.session.summary();
+  if (!r.judged) return;                    // ended before the calibration was done
+  const when = new Date().toLocaleString("en-GB", { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  renderReport(ui.summaryReport, r, { label: when });
+  ui.summary.showModal();
+  ui.summary.scrollTop = 0;
 }
 
-ui.camera.addEventListener("click", () => (state.stream ? stop() : startCamera()));
-ui.file.addEventListener("change", () => openVideo(ui.file.files[0]));
-ui.recalibrate.addEventListener("click", () => { state.rules.reset(); state.history = []; });
-ui.showCrops.addEventListener("change", () => { ui.crops.hidden = !ui.showCrops.checked; });
+// ---------------------------------------------------------------- controls
 
-// Flash: the screen becomes a white light around the image, for a face in a dark room. F toggles it, Esc ends it.
-function setFlash(on) {
-  document.body.classList.toggle("flash", on);
-  $("flashFrame").hidden = !on;
-  $("flash").setAttribute("aria-pressed", String(on));
-}
-$("flash").addEventListener("click", () => setFlash(!document.body.classList.contains("flash")));
-document.addEventListener("keydown", (e) => {
-  if (e.target.closest?.("input, select, textarea")) return;
-  if (e.key === "f" || e.key === "F") setFlash(!document.body.classList.contains("flash"));
-  if (e.key === "Escape") setFlash(false);
+const startDrive = () => begin(startCamera);
+ui.camera.addEventListener("click", startDrive);
+ui.cameraEnd.addEventListener("click", startDrive);
+ui.loaderRetry.addEventListener("click", () => retry());
+ui.sample.addEventListener("click", () => begin(() => openVideo(SAMPLE, { sample: true })));
+ui.end.addEventListener("click", endDrive);
+ui.video.addEventListener("ended", () => state.source && endDrive());
+ui.summaryClose.addEventListener("click", () => ui.summary.close());
+ui.summaryPrint.addEventListener("click", () => window.print());   // the print dialog can save a PDF; nothing is sent anywhere
+ui.summaryAgain.addEventListener("click", () => { ui.summary.close(); startDrive(); });
+ui.settingsBtn.addEventListener("click", () => openSettings(ui.settings.hidden));
+ui.settingsClose.addEventListener("click", () => openSettings(false));
+ui.recalibrate.addEventListener("click", () => { resetJudgement(); openSettings(false); });
+ui.awake.addEventListener("click", () => state.alarm.snooze(state.rules.lastT));
+ui.file.addEventListener("change", () => {
+  if (!ui.file.files[0]) return;
+  if (state.url) URL.revokeObjectURL(state.url);
+  state.url = URL.createObjectURL(ui.file.files[0]);
+  begin(() => openVideo(state.url));
 });
 
-// ---------------------------------------------------------------- model picker
+function setSound(on) {
+  siren.setOn(on);
+  save({ sound: on });
+  ui.soundBtn.textContent = on ? "Sound on" : "Sound off";
+  ui.soundBtn.setAttribute("aria-pressed", String(on));
+}
+ui.soundBtn.addEventListener("click", () => setSound(!siren.on));
+ui.volume.value = siren.volume;
+ui.volume.addEventListener("input", () => { siren.setVolume(+ui.volume.value); save({ volume: siren.volume }); });
+ui.voice.checked = siren.voice;
+ui.voice.addEventListener("change", () => { siren.voice = ui.voice.checked; save({ voice: siren.voice }); });
+ui.language.innerHTML = Object.entries(VOICE).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join("");
+ui.language.value = siren.language;
+ui.language.addEventListener("change", () => { siren.language = ui.language.value; save({ language: siren.language }); });
+ui.testAlarm.addEventListener("click", () => siren.preview(3, "microsleep"));
+for (const b of document.querySelectorAll(".play")) b.addEventListener("click", () => siren.preview(+b.dataset.stage, b.dataset.say));
 
-const tip = document.createElement("div");
-tip.className = "model-tip";
-document.body.append(tip);
+// Flash: a white frame around the picture lights the face in a dark car. F toggles it, Esc ends it.
+function setFlash(on) {
+  document.body.classList.toggle("flash", on);
+  ui.flashFrame.hidden = !on;
+  ui.flash.checked = on;
+}
+ui.flash.addEventListener("change", () => setFlash(ui.flash.checked));
+document.addEventListener("keydown", (e) => {
+  if (document.body.dataset.view !== "drive" || e.target.closest?.("input, select")) return;
+  if (e.key === "f" || e.key === "F") setFlash(ui.flashFrame.hidden);
+  if (e.key === "Escape") { setFlash(false); openSettings(false); }
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state.source) keepAwake(); });
 
-const tipStats = (m) => (m.kind === "temporal" ? `<ul><li>new drivers (5-fold CV): ${pct(m.cv_acc, 1)} on 3 classes, ` +
-  `${pct(m.cv_binary, 1)} alert vs drowsy</li><li>${m.train_windows.toLocaleString("en")} windows of 60 s · ` +
-  `${m.params.toLocaleString("en")} parameters</li></ul>` : m.mrl_test == null ? "" : `<ul>` +
-  `<li>MRL test (infrared): ${pct(m.mrl_test, 1)} · CEW test (normal camera): ${pct(m.cew_test, 1)}</li>` +
-  `<li>simulated webcam, all effects: ${pct(m.webcam_mrl, 1)} / ${pct(m.webcam_cew, 1)}</li>` +
-  `<li>${m.train_images.toLocaleString("en")} training eyes · ${m.params.toLocaleString("en")} parameters · ` +
-  `${m.train_minutes} min on an M4</li></ul>`);
+// ---------------------------------------------------------------- models
 
 function buildModels() {
+  ui.models.replaceChildren();
   for (const m of state.models) {
-    const chip = document.createElement("button");
-    chip.className = "chip";
-    chip.textContent = m.version;
-    chip.dataset.version = m.version;
-    chip.setAttribute("role", "radio");
-    chip.setAttribute("aria-checked", String(m.version === state.model));
-    chip.disabled = !m.live;
-    chip.addEventListener("click", () => selectModel(m.version));
-    chip.addEventListener("mouseenter", () => {
-      tip.innerHTML = `<b>${m.version}</b> · ${m.tagline}<ul>${m.changes.map((c) => `<li>${c}</li>`).join("")}</ul>` + tipStats(m);
-      const r = chip.getBoundingClientRect();
-      tip.style.left = `${Math.min(r.left, window.innerWidth - 340)}px`;
-      tip.style.top = `${r.bottom + 8}px`;
-      tip.classList.add("show");
-    });
-    chip.addEventListener("mouseleave", () => tip.classList.remove("show"));
-    ui.models.append(chip);
+    const b = document.createElement("button");
+    b.className = "model";
+    b.dataset.version = m.version;
+    b.setAttribute("role", "radio");
+    const result = m.kind === "temporal" ? `${pct(m.cv_acc, 1)} right on new drivers, 3 states` : m.cew_test ? `${pct(m.cew_test, 1)} right on normal-camera eyes` : "";
+    b.innerHTML = `<b>${m.version}</b>${m.tagline}${result ? `. ${result}` : ""}`;
+    b.addEventListener("click", () => selectModel(m.version));
+    ui.models.append(b);
   }
 }
 
 // rules: MediaPipe's blink scores decide; an eye model: its P(closed) decides. Same rules either way.
 async function selectModel(version) {
   const m = state.models.find((x) => x.version === version);
-  ui.stats.textContent = `loading ${version}…`;
-  state.eyeModel = null;
-  state.temporal = null;
-  if (m.kind === "temporal") {
-    const session = await ort.InferenceSession.create(m.file, { executionProviders: ["wasm"] });
-    state.temporal = { session, mean: m.mean, std: m.std, fps: m.fps, window: m.window, features: m.features.length,
-      classes: m.classes, buffer: [], probs: null };
-  } else if (m.file) {
-    const session = await ort.InferenceSession.create(m.file, { executionProviders: ["wasm"] });
-    state.eyeModel = { ...m, session };
-  }
+  const session = m.file ? await ort.InferenceSession.create(m.data ?? m.file, { executionProviders: ["wasm"] }) : null;
+  const temporal = m.kind === "temporal";
+  state.eyeModel = session && !temporal ? { ...m, session } : null;
+  state.temporal = temporal ? { session, mean: m.mean, std: m.std, fps: m.fps, window: m.window, features: m.features.length,
+    classes: m.classes, buffer: [], probs: null } : null;
   state.model = version;
-  // eyeTrack1 takes over drowsiness: PERCLOS and yawn rules off, microsleep and eyes-off-the-road stay
-  state.rules = new DriverRules(m.kind === "temporal" ? { ...RULES, perclosAttention: Infinity, perclosBreak: Infinity,
-    yawnsAttention: Infinity } : RULES);  // never mix closure signals from two models in one PERCLOS window
+  // eyeTrack1 takes over drowsiness: PERCLOS and yawn rules off, microsleep and eyes-off-the-road stay.
+  // New rules either way: never mix closure signals from two models in one PERCLOS window.
+  const rules = temporal ? { ...RULES, perclosAttention: Infinity, perclosBreak: Infinity, yawnsAttention: Infinity } : RULES;
+  state.rules = new DriverRules(rules);
+  state.alarm = new AlarmPolicy(rules);
   state.history = [];
   state.inferMs = 0;
-  for (const chip of ui.models.children) chip.setAttribute("aria-checked", String(chip.dataset.version === version));
-  ui.stats.textContent = `${version} ready`;
+  for (const b of ui.models.children) b.setAttribute("aria-checked", String(b.dataset.version === version));
+}
+
+// ---------------------------------------------------------------- the product page
+
+const scenery = document.querySelectorAll(".home video"), calm = matchMedia("(prefers-reduced-motion: reduce)");
+function playScenery() {
+  for (const v of scenery) if (calm.matches) { v.removeAttribute("autoplay"); v.pause(); } else v.play().catch(() => {});
+}
+playScenery();
+
+// A 10 s loop: a blink, then the eyes stay shut. The ruler runs from 0 to 6 s, with the limits of RULES and ALARM on it.
+const METRES_PER_S = 100 / 3.6;
+function heroLoop() {
+  const eye = new Eye(ui.heroEye), blink = [1.0, 1.2], shut = [2.6, 8.6], still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const show = (t) => {
+    const lid = ([a, b]) => clamp01(Math.min((t - a) / 0.12 + 0.5, (b - t) / 0.12 + 0.5));
+    const closedS = t >= shut[0] && t < shut[1] ? t - shut[0] : t >= blink[0] && t < blink[1] ? t - blink[0] : 0;
+    const over = closedS - RULES.longClosureS;
+    eye.set(0.06 + 0.94 * Math.max(lid(blink), lid(shut)));
+    ui.heroFigure.dataset.level = over >= 0 ? "2" : "0";
+    ui.heroFill.style.width = pct(clamp01(closedS / 6), 1);
+    ui.heroTime.textContent = `${closedS.toFixed(1)} s`;
+    ui.heroMetres.textContent = `${Math.round(closedS * METRES_PER_S)} m`;
+    ui.heroText.textContent = over >= ALARM.sirenAfterS ? "Siren" : over >= ALARM.loudAfterS ? "Louder" : over >= 0 ? "Alarm"
+      : closedS > 0.4 ? "Eyes shut" : closedS > 0 ? "A normal blink" : "Eyes open";
+  };
+  if (still) show(shut[0] + 2);
+  if (still) return show;
+  const frame = (ms) => {
+    if (state.manual) return;               // the video renderer moves the eye itself
+    if (document.body.dataset.view === "home") show((ms / 1000) % 10);
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+  return show;
 }
 
 // ---------------------------------------------------------------- start
 
-async function init() {
-  const manifest = await (await fetch("models/manifest.json")).json();
-  state.models = [RULES_MODEL, ...manifest.models.map((m) => ({ ...m, live: true })), ...COMING];
-  buildModels();
-  state.cropSpec = await (await fetch("eye_crop.json")).json();
-  // gauge threshold marks from the rules themselves (PERCLOS scale 0-30%, eyes-off-road scale 0-5 s)
-  const mark = (sel, share) => { document.querySelector(sel).style.strokeDasharray = `0 ${(share * 100).toFixed(1)} 0.9 100`; };
-  mark(".tick.a", RULES.perclosAttention / 0.3);
-  mark(".tick.b", RULES.perclosBreak / 0.3);
-  mark(".tick.c", RULES.offRoadAttentionS / 5);
-  mark(".tick.d", RULES.offRoadBreakS / 5);
-  const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE);
-  state.landmarker = await FaceLandmarker.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: LANDMARKER_MODEL, delegate: "GPU" },
-    runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
-  });
-  await selectModel(manifest.default);
-  ui.camera.disabled = false;
+const READY_NOTE = "Runs on your device. No video is uploaded.";
+
+// What the page is doing before a drive can start. share: 0-1 of the download.
+function progress(stateName, text, share) {
+  ui.loader.dataset.state = stateName;
+  if (ui.loaderText.textContent !== text) ui.loaderText.textContent = text;
+  ui.loaderPct.textContent = stateName === "loading" ? pct(share) : "";
+  ui.loaderBar.style.width = pct(share, 1);
+  ui.loaderTrack.setAttribute("aria-valuenow", Math.round(share * 100));
+  ui.loaderRetry.hidden = stateName !== "error";
 }
 
-// For tests: feed a video URL and read the latest driver state.
-window.eyeTracker = { state, selectModel, classifyEyes, extractEye, temporalStep, openVideoUrl: async (url) => openVideo(new File([await (await fetch(url)).blob()], "test.mp4", { type: "video/mp4" })) };
+async function init() {
+  const text = "Downloading the detection model";
+  progress("loading", text, 0);
+  const [manifest, spec, vision, runtime] = await Promise.all([fetch("models/manifest.json").then((r) => r.json()),
+    fetch("eye_crop.json").then((r) => r.json()), import(`${MEDIAPIPE}/vision_bundle.mjs`), import(`${ORT}ort.wasm.min.mjs`)]);
+  ort = runtime;
+  state.cropSpec = spec;
+  state.models = [RULES_MODEL, ...manifest.models];
+  const eyeModel = state.models.find((m) => m.version === manifest.default);
+  const fileset = await vision.FilesetResolver.forVisionTasks(`${MEDIAPIPE}/wasm`);
+  // sizes are the unpacked ones; on the wire it is about a third
+  const files = await download([
+    { key: "tracker", url: String(fileset.wasmBinaryPath), bytes: 12997248, keep: true },
+    { key: "face", url: LANDMARKER_MODEL, bytes: 3758596, keep: true },
+    { key: "runtime", url: `${ORT}ort-wasm-simd-threaded.wasm`, bytes: 14239897, keep: true },
+    { key: "eye", url: eyeModel.file, bytes: 1183922, keep: false },
+  ], (share) => progress("loading", text, share * 0.96));
 
-init().catch((err) => {
-  ui.stats.textContent = `error: ${err.message}`;
-  console.error(err);
-});
+  progress("loading", "Starting the detection", 0.97);
+  await new Promise((r) => setTimeout(r, 30));      // lets the page draw: what follows blocks it for a moment
+  const bytes = async (blob) => new Uint8Array(await blob.arrayBuffer());
+  ort.env.wasm.wasmPaths = ORT;
+  ort.env.wasm.wasmBinary = await files.runtime.arrayBuffer();
+  eyeModel.data = await bytes(files.eye);
+  buildModels();
+  const wasm = URL.createObjectURL(files.tracker);
+  state.landmarker = await vision.FaceLandmarker.createFromOptions({ ...fileset, wasmBinaryPath: wasm }, {
+    baseOptions: { modelAssetBuffer: await bytes(files.face), delegate: "GPU" },
+    runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
+  });
+  URL.revokeObjectURL(wasm);
+  await selectModel(manifest.default);
+  // The first run compiles the GPU shaders and takes seconds: spend them here, not in the driver's first frames.
+  const blank = Object.assign(document.createElement("canvas"), { width: 320, height: 240 });
+  blank.getContext("2d").fillRect(0, 0, 320, 240);
+  state.landmarker.detectForVideo(blank, performance.now());
+  progress("ready", "Ready to drive", 1);
+  note(READY_NOTE);
+}
+
+let ready;
+function retry() {
+  note("About 11 MB, on your first visit only. It then runs on your device.");
+  ready = init();
+  ready.catch((err) => {
+    console.error(err);
+    progress("error", "The download did not finish", 0);
+    note("Check your connection and try again.", true);
+  });
+}
+
+// threshold marks from the rules themselves (scales: 0-20% and 0-6 s)
+ui.perclosA.style.left = pct(RULES.perclosAttention / 0.2, 1);
+ui.perclosB.style.left = pct(RULES.perclosBreak / 0.2, 1);
+ui.offroadA.style.left = pct(RULES.offRoadAttentionS / 6, 1);
+ui.offroadB.style.left = pct(RULES.offRoadBreakS / 6, 1);
+setSound(siren.on);
+const hero = heroLoop();
+renderReport(ui.exampleReport, exampleDrive(), { label: "Example" });
+retry();
+
+// For tests and for rendering the video (tools/video/): feed a video, step through it, read the latest state.
+window.eyeTracker = { state, siren, hero, get ready() { return ready; }, progress, step, startSource, selectModel, classifyEyes, extractEye, temporalStep, endDrive,
+  openVideoUrl: (url) => openVideo(url) };

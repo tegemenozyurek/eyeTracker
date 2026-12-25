@@ -1,6 +1,6 @@
 # 👁️ eyeTracker
 
-[![Live demo](https://img.shields.io/badge/live%20demo-open%20in%20browser-2EA44F?logo=googlechrome&logoColor=white)](https://tegemenozyurek.github.io/eyeTracker/)
+[![Live demo](https://img.shields.io/badge/live%20demo-open%20in%20browser-2EA44F?logo=googlechrome&logoColor=white)](https://eyetracker.web.app)
 [![Python](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![MediaPipe](https://img.shields.io/badge/MediaPipe-face%20landmarker-0097A7?logo=google&logoColor=white)](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker)
@@ -13,12 +13,12 @@ driver's eyes, mouth and head and detects **drowsiness** (eye closure, PERCLOS, 
 **distraction** (eyes off the road), with three alert levels: OK, Attention, Take a break. Face tracking and all models
 run on your device; no frame is ever uploaded.
 
-**▶ [Try the live demo](https://tegemenozyurek.github.io/eyeTracker/)**
+**▶ [Try the live demo](https://eyetracker.web.app)**
 
-[![The demo in the browser](assets/demo.png)](https://tegemenozyurek.github.io/eyeTracker/)
+[![eyeTracker: when your eyes close, it wakes you](assets/demo.png)](https://eyetracker.web.app)
 
-<sub>The demo at <code>localhost:8010</code>: pick a model at the top, start the camera, and the driver state, PERCLOS and
-eyes-off-the-road gauges, eye closure, blinks, yawns and head pose update every frame.</sub>
+<sub>The product page. In the phone, the real app on the sample drive: eyes closed for more than 1.5 s, so the alarm rings until
+they open. Acted footage by <a href="https://www.pexels.com/@ketut-subiyanto/">Ketut Subiyanto</a>, Pexels.</sub>
 
 ![Showcase](assets/showcase.png)
 
@@ -41,8 +41,8 @@ Everything in the diagram runs in the browser: MediaPipe on the GPU, the models 
 
 ## Run it
 
-**Live demo: [tegemenozyurek.github.io/eyeTracker](https://tegemenozyurek.github.io/eyeTracker/)** (Chrome or Edge;
-nothing to install, the camera feed never leaves your device).
+**Live: [eyetracker.web.app](https://eyetracker.web.app)** (Chrome or Edge; nothing to install, the camera feed never
+leaves your device). No camera at hand? **Watch a sample drive** runs the same detection on an acted video.
 
 Or run it locally:
 
@@ -52,10 +52,54 @@ cd eyeTracker
 python3 -m http.server -d web 8010      # then open http://localhost:8010 (Chrome or Edge)
 ```
 
-The trained models are in the repo, so no dataset is needed. Press **Start camera**, look at the screen for 3 seconds
-(that sets "the road"), then close your eyes for 2 seconds, look to the side, or yawn three times. In a dark room,
-**Flash** turns the screen into a light. Pick a model in the header; turn on **Model input** to see the aligned eye
-crops the CNN receives.
+The trained models are in the repo, so no dataset is needed. Press **Start a drive**, look at the screen for 3 seconds
+(that sets "the road"), then close your eyes for 2 seconds or look to the side. **Settings** holds the volume, the
+language of the spoken prompts (English, Turkish, German), a screen light for dark rooms, the detection model and the raw
+signals.
+
+### The alarm
+
+| danger | when | what you hear |
+|---|---|---|
+| microsleep | eyes closed for 1.5 s | alarm, louder after 1.5 s more, a siren after 4 s, "Wake up!" every 4 s, until the eyes open |
+| eyes off the road | 2 s, then 4 s | a chime every second, then the same alarm with "Eyes on the road!" |
+| drowsy (PERCLOS ≥ 11.5%) | over the last 60 s | "Stop and take a break", every 20 s |
+| tired (PERCLOS ≥ 4.5% or 3 yawns) | over 60 s / 5 min | "Plan a break soon", every 45 s |
+
+**I'm awake** pauses the last two for 5 minutes, never the first two. The timing lives in [`web/alarm.js`](web/alarm.js)
+(tested in [`web/alarm.test.mjs`](web/alarm.test.mjs)), the sounds are synthesized in [`web/sound.js`](web/sound.js).
+
+### The fatigue report
+
+<img src="assets/report.png" width="420" align="right" alt="Example of a fatigue report">
+
+Every drive ends with a report: a verdict in plain words, whether to drive on, the share of time with closed eyes over the
+whole drive (PERCLOS), and every alarm with its time and length. **Save as PDF** uses the browser's own print dialog. The
+report exists only in the open page; closing it deletes it. The picture shows the example from the product page (invented
+data, 84 minutes).
+
+The log behind it is [`web/session.js`](web/session.js), the report [`web/report.js`](web/report.js), both tested in
+[`web/session.test.mjs`](web/session.test.mjs).
+
+<br clear="right">
+
+### The first visit
+
+The page downloads the face tracker, the ONNX runtime and the models (about 11 MB) and shows the progress. The large files are
+then kept in the browser's cache ([`web/assets.js`](web/assets.js)), so later visits skip the download.
+
+### Hosting
+
+The site is static and lives on **Firebase Hosting** (site `eyetracker`, settings in [`firebase.json`](firebase.json)). A
+deploy is a manual step; pushing to GitHub publishes nothing.
+
+```bash
+npm install -g firebase-tools && firebase login     # once
+firebase deploy --only hosting
+```
+
+The Content-Security-Policy in `firebase.json` lets the page connect only to its own site and to the two places the
+libraries and the face model are downloaded from (jsDelivr, Google's MediaPipe storage).
 
 ## Results
 
@@ -201,6 +245,7 @@ step are in [NOTES.md](NOTES.md).
 | 15. Benchmark | all models side by side, browser speed 13.6 ms per frame | [`step-15`](https://github.com/tegemenozyurek/eyeTracker/tree/step-15-benchmark) |
 | 16. README | this page, final cleanup | [`step-16`](https://github.com/tegemenozyurek/eyeTracker/tree/step-16-final-readme) |
 | 17. Drowsiness tuning | rule thresholds learned with few false alarms (macro F1 39.8% → 44.7%); blink channels for `eyeTrack1` (44.4% → 44.9%, within the noise) | [`step-17`](https://github.com/tegemenozyurek/eyeTracker/tree/step-17-drowsiness-tuning) |
+| 18. Product | escalating alarm that rings until the driver is back, fatigue report, download progress, new interface, sample drive, Firebase Hosting | [`step-18`](https://github.com/tegemenozyurek/eyeTracker/tree/step-18-product) |
 
 <details>
 <summary>Retrain everything from scratch</summary>
@@ -244,6 +289,9 @@ python scripts/benchmark.py && python scripts/make_showcase.py
   RLDD features were extracted by a third party, not by the dataset's authors; the live features follow their code.
 - **No live, labelled webcam evaluation.** The webcam results are a simulation and face photos; the demo has not been
   tested on recorded drives or in a car.
+- **A yawn behind a hand is missed**, as in the sample drive: the yawn rule needs to see the open mouth. The closed eyes
+  still set off the alarm.
+- **The alarm needs the page in view.** Browsers pause the camera page in a background tab, and then the alarm is silent.
 - **Data gaps:** CEW eyes are 24 px grayscale; its closed- and open-eye photos come from different collections. MRL is
   37 people. Sunglasses, night driving with infrared light, and drivers outside these datasets' demographics are not
   covered.
@@ -270,6 +318,8 @@ repo; `scripts/download_data.py` fetches them.
 - **CEW:** Song, Tan, Liu, Chen, *Eyes Closeness Detection from Still Images with Multi-scale Histograms of Principal
   Oriented Gradients*, Pattern Recognition 2014.
 - **LFW:** Huang, Ramesh, Berg, Learned-Miller, *Labeled Faces in the Wild*, UMass Amherst 2007.
+- **Sample drive and video:** acted clips by [Ketut Subiyanto](https://www.pexels.com/@ketut-subiyanto/) (Pexels license), cut by
+  [`tools/video/make_sample.sh`](tools/video/make_sample.sh). Road at night and at dawn: [Mixkit](https://mixkit.co/license/#videoFree) (free license). Typeface: Hanken Grotesk (SIL OFL, [`web/fonts/OFL.txt`](web/fonts/OFL.txt)).
 - **MediaPipe** Face Landmarker (Google) and **ONNX Runtime Web** (Microsoft) run the demo in the browser.
 - Sister project: [emotionDetecter](https://github.com/tegemenozyurek/emotionDetecter), whose structure, alignment idea and
   webcam augmentation this project reuses.
